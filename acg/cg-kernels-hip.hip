@@ -2075,7 +2075,7 @@ int acgsolverhip_solve_device(
     /* free vectors */
     hipFree(d_startrows);
     hipFree(d_x); hipFree(d_b);
-    acghaloexchange_free(&haloexchange, halo, comm);
+    acghaloexchange_free(&haloexchange);
 
     /* check for HIP errors */
     if (hipGetLastError() != hipSuccess)

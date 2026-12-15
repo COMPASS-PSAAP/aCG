@@ -313,6 +313,7 @@ struct acghaloexchange
     void * recvbuf;
     void * sendreqs;
     void * recvreqs;
+    int reqsblock; /* sendreqs points into recvreqs's allocation (ST) */
 #if defined(ACG_HAVE_CUDA) || defined(ACG_HAVE_HIP)
     void * d_sendbuf;
     void * d_recvbuf;
@@ -395,9 +396,7 @@ ACG_API int acghaloexchange_init_hip(
  * exchange.
  */
 ACG_API void acghaloexchange_free(
-    struct acghaloexchange * haloexchange,
-    const struct acghalo * halo,
-    const struct acgcomm * comm);
+    struct acghaloexchange * haloexchange);
 
 /**
  * ‘acghaloexchange_profile()’ obtain detailed performance profiling

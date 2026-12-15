@@ -66,8 +66,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-//#include <rocprofiler-sdk-roctx/roctx.h>
-
 /*
  * profiling
  */
@@ -88,8 +86,7 @@
  * ‘acgsolverhip_free()’ frees storage allocated for a solver.
  */
 void acgsolverhip_free(
-    struct acgsolverhip * cg,
-    const struct acgcomm * comm)
+    struct acgsolverhip * cg)
 {
     acgvector_free(&cg->r);
     acgvector_free(&cg->p);
@@ -98,10 +95,10 @@ void acgsolverhip_free(
     if (cg->q) { acgvector_free(cg->q); } free(cg->q);
     if (cg->z) { acgvector_free(cg->z); } free(cg->z);
     if (cg->dx) { acgvector_free(cg->dx); } free(cg->dx);
-    if (cg->haloexchange) acghaloexchange_free(cg->haloexchange, cg->halo, comm);
-    free(cg->haloexchange);
     if (cg->halo) acghalo_free(cg->halo);
     free(cg->halo);
+    if (cg->haloexchange) acghaloexchange_free(cg->haloexchange);
+    free(cg->haloexchange);
     if (!cg->use_rocshmem) {
         hipFree(cg->d_bnrm2sqr);
         hipFree(cg->d_r0nrm2sqr);
@@ -515,13 +512,12 @@ int acgsolverhip_solvempi(
     err = hipEventRecord(preadytosend, stream); if (err) return ACG_ERR_HIP;
     err = hipEventCreateWithFlags(&preceived, hipEventDisableTiming); if (err) return ACG_ERR_HIP;
 
-    //roctxProfilerResume(0);
-
 #ifdef ACG_HAVE_STREAM_TRIGGERING
     if(comm->type == acgcomm_st)
     {
         /* Create specialized MPIS_Queue */
         err = MPIS_Queue_create(&comm->mpist_queue, CXI, MPI_INFO_NULL, &commstream);
+        if (err) return ACG_ERR_MPI;
         /* Match the MPIS_Requests made earlier. The requests are one
          * contiguous [recvs | sends] block (see halo.c). The match calls
          * return new handles and leave the originals unmatched, so match all
@@ -534,7 +530,9 @@ int acgsolverhip_solvempi(
             MPIS_Request * matched = malloc(nreqs*sizeof(MPIS_Request));
             if (!matched) return ACG_ERR_ERRNO;
             err = MPIS_Matchall(nreqs, reqs, matched, MPI_INFO_NULL);
+            if (err) { free(matched); return ACG_ERR_MPI; }
             err = MPIS_Request_freeall(nreqs, reqs);
+            if (err) { free(matched); return ACG_ERR_MPI; }
             memcpy(reqs, matched, nreqs*sizeof(MPIS_Request));
             free(matched);
         }
@@ -1170,8 +1168,19 @@ int acgsolverhip_solvempi(
 #ifdef ACG_HAVE_STREAM_TRIGGERING
     if(comm->type == acgcomm_st)
     {
-        /* Create specialized MPIS_Queue */
-        MPIS_Queue_free(&comm->mpist_queue);
+        /* Free the matched requests while the queue still exists:
+         * MPIS_Request_free() goes through the active queue, which
+         * MPIS_Queue_free() clears. Wait for the last enqueued wait first.
+         * The freed handles are set to MPIS_REQUEST_NULL;
+         * acghaloexchange_free() frees the array itself. */
+        hipStreamSynchronize(commstream);
+        int nreqs = halo->nsenders + halo->nrecipients;
+        if (nreqs > 0) {
+            err = MPIS_Request_freeall(nreqs, (MPIS_Request *) cg->haloexchange->recvreqs);
+            if (err) return ACG_ERR_MPI;
+        }
+        err = MPIS_Queue_free(&comm->mpist_queue);
+        if (err) return ACG_ERR_MPI;
     }
 #endif
 

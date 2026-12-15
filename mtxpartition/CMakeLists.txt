@@ -52,8 +52,8 @@ set(PROJECT_SOURCES
 	../acg/metis.h
 	../acg/mtxfile.c
 	../acg/mtxfile.h
-  ../acg/prefixsum.c
-  ../acg/prefixsum.h
+	../acg/prefixsum.c
+	../acg/prefixsum.h
 	../acg/sort.c
 	../acg/sort.h
 	../acg/symcsrmatrix.c

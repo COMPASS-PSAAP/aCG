@@ -801,6 +801,7 @@ int acghaloexchange_init(
 
     /* allocate storage for requests */
     void * sendreqs = NULL, * recvreqs = NULL;
+    int reqsblock = 0;
     if (comm->type == acgcomm_mpi || comm->type == acgcomm_nvshmem) {
 #if defined(ACG_HAVE_MPI)
         sendreqs = malloc(halo->nrecipients*sizeof(MPI_Request));
@@ -818,6 +819,7 @@ int acghaloexchange_init(
         recvreqs = malloc((halo->nsenders+halo->nrecipients)*sizeof(MPIS_Request));
         if (!recvreqs) { free(recvbuf); free(sendbuf); return ACG_ERR_ERRNO; }
         sendreqs = (MPIS_Request *) recvreqs + halo->nsenders;
+        reqsblock = 1;
     }
 #else
     }
@@ -829,6 +831,7 @@ int acghaloexchange_init(
     haloexchange->recvbuf = recvbuf;
     haloexchange->sendreqs = sendreqs;
     haloexchange->recvreqs = recvreqs;
+    haloexchange->reqsblock = reqsblock;
 #if defined(ACG_HAVE_CUDA) || defined(ACG_HAVE_HIP)
     haloexchange->d_sendbuf = NULL;
     haloexchange->d_recvbuf = NULL;
@@ -1138,26 +1141,14 @@ int acghaloexchange_init_cuda(
  * exchange.
  */
 void acghaloexchange_free(
-    struct acghaloexchange * haloexchange,
-    const struct acghalo * halo,
-    const struct acgcomm * comm)
+    struct acghaloexchange * haloexchange)
 {
     free(haloexchange->sendbuf);
     free(haloexchange->recvbuf);
-#if defined(ACG_HAVE_STREAM_TRIGGERING)
-    if(comm->type == acgcomm_st)
-    {
-        //for(int index = 0; index < halo->nrecipients; index++)
-        //    MPIS_Request_free(&haloexchange->sendreqs[index]);
-        //for(int index = 0; index < halo->nsenders; index++)
-        //    MPIS_Request_free(&haloexchange->recvreqs[index]);
-    }
-#endif
-#if defined(ACG_HAVE_STREAM_TRIGGERING)
-    /* For ST, sendreqs points into the recvreqs allocation. */
-    if (comm->type != acgcomm_st)
-#endif
-    free(haloexchange->sendreqs);
+    /* With ST, sendreqs points into the recvreqs allocation. The ST
+     * requests themselves are freed by acgsolverhip_solvempi(), before
+     * its queue. */
+    if (!haloexchange->reqsblock) free(haloexchange->sendreqs);
     free(haloexchange->recvreqs);
 #if defined(ACG_HAVE_CUDA)
     if (haloexchange->use_nvshmem) {
@@ -1812,7 +1803,7 @@ int acghaloexchange_init_hip(
         int tag = 99;
         for (int p = 0; p < halo->nsenders; p++) {
 #if defined(ACG_DEBUG_HALO)
-            fprintf(stderr, "%s: posting MPI_Irecv %d of %d for rank %d of size %d at offset %d from sender %d with tag %d\n", __func__, p+1, halo->nsenders, rank, halo->recvcounts[p], halo->rdispls[p], halo->senders[p], tag);
+            fprintf(stderr, "%s: MPIS_Recv_init %d of %d for rank %d of size %d at offset %d from sender %d with tag %d\n", __func__, p+1, halo->nsenders, rank, halo->recvcounts[p], halo->rdispls[p], halo->senders[p], tag);
 #endif
             void * recvbufp = (char *) d_recvbuf + recvtypesize*halo->rdispls[p];
             err = MPIS_Recv_init(
@@ -1822,7 +1813,7 @@ int acghaloexchange_init_hip(
         }
         for (int p = 0; p < halo->nrecipients; p++) {
 #if defined(ACG_DEBUG_HALO)
-            fprintf(stderr, "%s: posting MPI_Isend %d of %d from rank %d of size %d at offset %d for recipient %d with tag %d\n", __func__, p+1, halo->nrecipients, rank, halo->sendcounts[p], halo->sdispls[p], halo->recipients[p], tag);
+            fprintf(stderr, "%s: MPIS_Send_init %d of %d from rank %d of size %d at offset %d for recipient %d with tag %d\n", __func__, p+1, halo->nrecipients, rank, halo->sendcounts[p], halo->sdispls[p], halo->recipients[p], tag);
 #endif
             void * sendbufp = (char *) d_sendbuf + sendtypesize*halo->sdispls[p];
             err = MPIS_Send_init(
@@ -2116,8 +2107,10 @@ int acghalo_exchange_hip_begin(
         if (err) { if (mpierrcode) *mpierrcode = err; return ACG_ERR_MPI; }
 #if defined(ACG_HAVE_STREAM_TRIGGERING)
     } else if (comm->type == acgcomm_st) {
-        MPIS_Enqueue_startall(comm->mpist_queue, halo->nsenders, recvreqs);
-        MPIS_Enqueue_startall(comm->mpist_queue, halo->nrecipients, sendreqs);
+        err = MPIS_Enqueue_startall(comm->mpist_queue, halo->nsenders, recvreqs);
+        if (err) return ACG_ERR_MPI;
+        err = MPIS_Enqueue_startall(comm->mpist_queue, halo->nrecipients, sendreqs);
+        if (err) return ACG_ERR_MPI;
 #endif
     } else if (comm->type == acgcomm_rccl) {
 #if defined(ACG_HAVE_RCCL)
@@ -2212,8 +2205,9 @@ int acghalo_exchange_hip_end(
 #if defined(ACG_HAVE_STREAM_TRIGGERING)
     } else if (comm->type == acgcomm_st) {
         /* recvreqs is the start of the contiguous [recvs | sends] block */
-        MPIS_Enqueue_waitall(comm->mpist_queue, halo->nsenders+halo->nrecipients,
-                             recvreqs, MPI_STATUSES_IGNORE);
+        err = MPIS_Enqueue_waitall(comm->mpist_queue, halo->nsenders+halo->nrecipients,
+                                   recvreqs, MPI_STATUSES_IGNORE);
+        if (err) return ACG_ERR_MPI;
         if (!warmup) {
             int sendtypesize, recvtypesize;
             err = acgdatatype_size(sendtype, &sendtypesize); if (err) return err;

@@ -75,8 +75,6 @@
 #include <stream-triggering.h>
 #endif
 
-//#include <rocprofiler-sdk-roctx/roctx.h>
-
 #include <float.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -359,6 +357,7 @@ static void program_options_print_help(
     fprintf(f, " Communication library options:\n");
 #ifdef ACG_HAVE_STREAM_TRIGGERING
     fprintf(f, "  --comm TYPE           none, mpi, rccl, rocshmem, or st. [mpi]\n");
+    fprintf(f, "                        st works only with --solver acg.\n");
 #else
     fprintf(f, "  --comm TYPE           none, mpi, rccl or rocshmem. [mpi]\n");
 #endif
@@ -861,9 +860,6 @@ int main(int argc, char *argv[])
     int threadlevel;
     mpierrcode = MPI_Init_thread(
         &argc, &argv, MPI_THREAD_FUNNELED, &threadlevel);
-
-    //roctxProfilerPause(0);
-
     if (mpierrcode) {
         MPI_Error_string(mpierrcode, mpierrstr, &mpierrstrlen);
         fprintf(stderr, "%s: MPI_Init_thread failed with %s\n",
@@ -965,6 +961,21 @@ int main(int argc, char *argv[])
         MPI_Finalize();
         return EXIT_FAILURE;
     }
+#ifdef ACG_HAVE_STREAM_TRIGGERING
+    /* Only acgsolverhip_solvempi() creates the ST queue and matches the
+     * halo requests. */
+    errexit = args.commtype == acgcomm_st && args.solvertype != acgsolver_acg;
+    MPI_Allreduce(MPI_IN_PLACE, &errexit, 1, MPI_C_BOOL, MPI_LOR, mpicomm);
+    if (errexit) {
+        if (rank == root) {
+            fprintf(stderr, "%s: --comm st needs --solver acg (not %s)\n",
+                    program_invocation_short_name, acgsolvertypestr(args.solvertype));
+        }
+        program_options_free(&args);
+        MPI_Finalize();
+        return EXIT_FAILURE;
+    }
+#endif
 
     const char * Apath = args.Apath;
     const char * bpath = args.bpath;
@@ -1206,7 +1217,7 @@ int main(int argc, char *argv[])
 #endif
 #if defined(ACG_HAVE_STREAM_TRIGGERING)
     } else if (use_st) {
-        if (rank == root && use_st) fprintf(stderr, "Using MPI alongside ST communication\n");
+        if (rank == root) fprintf(stderr, "Using MPI alongside ST communication\n");
         err = acgcomm_init_st(&comm, mpicomm, &mpierrcode);
         if (err) {
             fprintf(stderr, "%s: %s\n", program_invocation_short_name, acgerrcodestr(err,mpierrcode));
@@ -2307,7 +2318,7 @@ int main(int argc, char *argv[])
         if (err) {
             if (rank == root)
                 fprintf(stderr, "%s: %s\n", program_invocation_short_name, acgerrcodestr(err, mpierrcode));
-            acgsolverhip_free(&cg, &comm);
+            acgsolverhip_free(&cg);
             acgvector_free(&x);
             acgvector_free(&b);
             acgsymcsrmatrix_free(&A);
@@ -2326,7 +2337,7 @@ int main(int argc, char *argv[])
             hipDeviceReset();
             return EXIT_FAILURE;
         }
-        acgsolverhip_free(&cg, &comm);
+        acgsolverhip_free(&cg);
     } else {
         if (verbose > 0) {
             if (rank == root) fprintf(stderr, "preparing solver: ");
